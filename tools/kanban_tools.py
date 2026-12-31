@@ -790,7 +790,9 @@ def _handle_complete(args: dict, **kw) -> str:
         # judge by calling kanban_complete before acceptance criteria are met. Only enforce when a judge is
         # actually reachable — see _goal_judge_available for why an unavailable judge fails open.
         task = kb.get_task(conn, tid)
-        _goal_gate("kanban_complete", task, tid, (summary or result or "").strip())
+        # The two fields may differ: the judge has to see the evidence wherever the worker put it.
+        evidence = "\n\n".join(dict.fromkeys(part.strip() for part in (summary, result) if part and part.strip()))
+        _goal_gate("kanban_complete", task, tid, evidence)
         try:
             ok = kb.complete_task(
                 conn, tid, result=result, summary=summary, metadata=metadata,
