@@ -306,3 +306,25 @@ def test_a_loss_recorded_against_a_superseded_run_is_dropped(board):
     board.conn.commit()
     record_worker_loss(policy, "managed_worker_failed", pid=1234, bound=False)
     assert count() == 1
+
+
+@pytest.mark.parametrize(("status", "blocked"), [(15, False), (9, False), (1 << 8, True)],
+                         ids=["sigterm", "sigkill", "exit-1"])
+def test_workers_killed_together_from_outside_are_retried_not_blocked(board, status, blocked):
+    """An OOM killer takes several submitters in one tick. That says nothing about the cards: none is
+    charged or parked, and the respawn waits out the cooldown. Identical crashes of their own still park."""
+    conn = board.conn
+    tids = [kb.create_task(conn, title=f"card {i}", assignee="a") for i in range(3)]
+    for i, tid in enumerate(tids):
+        kb.claim_task(conn, tid, claimer=f"{HOST}:w{i}")
+        conn.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (4_190_000 + i, tid))
+        kbd._record_worker_exit(4_190_000 + i, status)
+    conn.commit()
+
+    assert sorted(kbd.detect_crashed_workers(conn)) == sorted(tids)
+    kb.recompute_ready(conn)
+    for tid in tids:
+        task = kb.get_task(conn, tid)
+        assert (task.status, task.consecutive_failures) == (("blocked", 1) if blocked else ("ready", 0))
+        if not blocked:
+            assert kbd.check_respawn_guard(conn, tid) == "infrastructure_cooldown"

@@ -1354,7 +1354,7 @@ def _record_task_failure(
     unconditionally (caller applied its own bounded-retry policy).
 
     ``infrastructure=True``: the host refused the spawn (no restart-safe scope,
-    #114720) or its gateway never answered the worker — nothing about the card ran, so the run and event are recorded
+    #114720), its gateway never answered, or a signal from outside killed the worker: the run and event are recorded
     with ``infrastructure: true`` but ``consecutive_failures`` is left alone and
     the breaker never trips; the card stays retryable and
     :func:`check_respawn_guard` spaces the retries.
@@ -2492,7 +2492,7 @@ def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
         command,
         unit_suffix=f"kanban-{task.id}-run-{task.current_run_id}",
         require_restart_safe_scope=True,
-        outlives_parent=True,
+        outlives_parent=True, oom_preferred=False,  # a ~20 MB waiter whose death ends the turn
     ).argv
 
 

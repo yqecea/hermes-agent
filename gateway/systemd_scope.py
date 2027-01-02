@@ -304,10 +304,12 @@ def _is_supervised_gateway_process() -> bool:
 
 
 def _build_systemd_scope_argv(shell_argv: list[str], unit_suffix: str, *,
-                              prefix: str = "hermes-worker", memory_max: bool = True) -> list[str]:
+                              prefix: str = "hermes-worker", memory_max: bool = True,
+                              oom_preferred: bool = True) -> list[str]:
     """Wrap *shell_argv* in a ``systemd-run --user --scope`` invocation with its own
     memory accounting, so an OOM in the worker cannot kill the gateway cgroup, and make it
-    the kernel's preferred victim when the whole host runs out (``_OOM_PREFERENCE_PREFIX``).
+    the kernel's preferred victim when the whole host runs out (``_OOM_PREFERENCE_PREFIX``),
+    unless ``oom_preferred=False``: a small process that only waits frees nothing when killed.
 
     ``--collect`` makes the transient scope self-clean after exit; ``--unit`` gives it a recognisable name
     for ``systemctl --user status`` / journalctl. See #70716.
@@ -318,7 +320,8 @@ def _build_systemd_scope_argv(shell_argv: list[str], unit_suffix: str, *,
     if binary is None:
         # Caller should have probed availability; never pass None into Popen anyway.
         return shell_argv
-    return _systemd_scope_argv(binary, f"{prefix}-{unit_suffix}", *_OOM_PREFERENCE_PREFIX, *shell_argv,
+    return _systemd_scope_argv(binary, f"{prefix}-{unit_suffix}",
+                               *(_OOM_PREFERENCE_PREFIX if oom_preferred else ()), *shell_argv,
                                memory_max=memory_max)
 
 
@@ -394,6 +397,7 @@ def scoped_spawn_lost_user_bus(spawn_env: dict[str, str]) -> bool:
 def restart_safe_gateway_child_argv(
     command: list[str], *, unit_suffix: str, require_restart_safe_scope: bool,
     outlives_parent: bool = False, degraded_consequence: str = _CRON_DEGRADED_CONSEQUENCE,
+    oom_preferred: bool = True,
 ) -> GatewayChildDispatch:
     """Place a managed-systemd gateway child outside the gateway cgroup.
 
@@ -441,7 +445,7 @@ def restart_safe_gateway_child_argv(
             f"/run/user/{os.getuid()}/bus). On a system-level service install, run "  # windows-footgun: ok — behind the _IS_LINUX return above
             "`sudo loginctl enable-linger <gateway-user>` and restart the gateway."
         )
-    scoped = _build_systemd_scope_argv(command, unit_suffix=unit_suffix)
+    scoped = _build_systemd_scope_argv(command, unit_suffix=unit_suffix, oom_preferred=oom_preferred)
     if scoped == command:
         return _degrade("systemd-run disappeared after the availability probe")
     return GatewayChildDispatch("scoped", scoped)

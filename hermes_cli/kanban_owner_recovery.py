@@ -1,11 +1,15 @@
 """Read-only canonical admission fences for dispatcher reclaim paths."""
 import json
 from pathlib import Path
+import signal
 import time
 import psutil
 
 # The submitter's exit when its gateway never answered (74 == BSD EX_IOERR).
 HOST_STALL_EXIT_CODE = 74
+# The submitter only waits for its gateway, so a kill signal never comes from the card's own work: an
+# out-of-memory killer (kernel, earlyoom, systemd-oomd) or an operator sent it. Numbers: Windows has no SIGKILL.
+_OUTSIDE_KILLS = (int(signal.SIGTERM), 9)
 # Free stalls in a row; the next one counts, so a card on a dead gateway ends up blocked.
 _FREE_HOST_STALLS = 6
 
@@ -259,15 +263,19 @@ def apply_attempt_note(conn, task_id, pid, dead, board=None) -> None:
     protocol-violation streak (which reads the persisted payload) does not count it.
 
     A submitter whose gateway never answered costs the card no retry, ``_FREE_HOST_STALLS`` times in
-    a row. The next one is an ordinary crash that names the gateway and keeps the cooldown.
+    a row. The next one is an ordinary crash that names the gateway and keeps the cooldown. A submitter
+    killed by a signal gets the same: one memory shortage kills several at once, and booking that as
+    identical crashes blocked every card it touched.
     """
     lost = _latest_run_event(conn, task_id, "worker_lost")
     note = owner_attempt_note(conn, task_id, lost)
-    if dead.code == HOST_STALL_EXIT_CODE and _gateway_never_answered(conn, task_id, board):
+    killed = dead.kind == "signaled" and dead.code in _OUTSIDE_KILLS
+    if killed or (dead.code == HOST_STALL_EXIT_CODE and _gateway_never_answered(conn, task_id, board)):
         used_up = _free_stalls_used_up(conn, task_id)
         dead.event_payload["infrastructure_exhausted" if used_up else "infrastructure"] = True
         if used_up:
-            note = f"the gateway did not answer {_FREE_HOST_STALLS + 1} attempts in a row"
+            what = "the worker was killed from outside" if killed else "the gateway did not answer"
+            note = f"{what} {_FREE_HOST_STALLS + 1} attempts in a row"
     if not note:
         return
     dead.event_payload["attempt_note"] = note

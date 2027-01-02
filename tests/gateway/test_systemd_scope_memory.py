@@ -83,6 +83,13 @@ def test_scoped_command_is_preferred_oom_victim_and_always_runs(monkeypatch, tmp
     assert (result.returncode, echoed) == (3, literal)
     assert score == ("1000" if choom == "works" else inherited)
 
+    # A process that only waits keeps the inherited score.
+    waiter = systemd_scope._build_systemd_scope_argv(
+        ["/bin/sh", "-c", "read -r n </proc/self/oom_score_adj; echo $n"], unit_suffix="w", oom_preferred=False)
+    kept = subprocess.run(waiter, capture_output=True, text=True, encoding="utf-8", timeout=30,
+                          stdin=subprocess.DEVNULL, check=True)
+    assert kept.stdout.strip() == inherited
+
     # A server started from such a command goes back to a service's score.
     server = systemd_scope._build_systemd_scope_argv(
         [sys.executable, "-c", "from gateway.run_bootstrap import _start_gateway_own_process_env as start\n"
