@@ -3,15 +3,17 @@ import asyncio
 import contextlib
 from contextlib import closing
 from dataclasses import asdict, replace
+import logging
 import threading
 import json
-import logging
 import math
 import time
 from pathlib import Path
 import sqlite3
 
 from persistence.core.errors import AuthorityRefusal
+
+logger = logging.getLogger(__name__)
 
 
 def build_kanban_policy(connection, params, config):
@@ -105,6 +107,10 @@ async def run_task(connection, params):
     # task closes. Retry checks the saved claim, never reinterprets updated cards.
     request_id = 'kanban:' + json.dumps([params.get('board'), params.get('task_id'), params.get('run_id')], separators=(',', ':'))
     sid = local_session_id(authority.profile_id, connection.actor.subject, request_id)
+    try:
+        await asyncio.to_thread(settle_earlier_attempts, params.get('task_id'))
+    except Exception:  # health: allow BLE001 -- the card runs without them; the orphan sweep still brings them
+        logger.warning('results of earlier attempts of %s are not on the card yet', params.get('task_id'), exc_info=True)
     saved = store.bindings.receipt(sid) if store.sessions.get(sid) is not None else None
     if saved is not None:
         policy = restore_policy(saved.policy)
@@ -540,6 +546,88 @@ def _bound_claim_is_live(context):
             return _bound_worker_matches(conn, context)
     except sqlite3.Error:
         return False
+
+
+# Outcomes after which the worker itself handed the card on: what its subagents reported is in that handoff.
+_HANDED_ON = frozenset({'completed', 'blocked', 'scheduled', 'review_requested', 'changes_requested'})
+
+
+def card_attempt(session_id):
+    """The card context of the attempt *session_id* ran, read from the profile in scope; None for any other session."""
+    from gateway.session_policy import restore_policy
+    from persistence_assembly import open_persistence, profile_scope
+    store = open_persistence(profile_scope())
+    session = store.sessions.get(session_id) if session_id else None
+    if session is None or session.source != 'kanban':
+        return None
+    return json.loads(restore_policy(store.bindings.receipt(session_id).policy).kanban_json or 'null')
+
+
+def settle_subagent_result(context, evt):
+    """Settle a subagent's result owed to a card's attempt. False while the attempt still runs: its own stop
+    gate takes it. An attempt that died leaves it to the next one as a comment on the card, once; no turn
+    starts in the dead attempt's session."""
+    from agent.subagents import background as ledger
+    from gateway.run import _format_gateway_process_notification
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+    if ledger.is_interim_delegation_event(evt):
+        return True  # the unit's own result follows
+    claim = ledger.claim_event_delivery(evt, 'kanban-card')
+    if claim is None:
+        return True  # settled, or in another consumer's hands
+    settled = False
+    try:
+        with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
+            task = kb.get_task(conn, context['task_id'])
+            run = conn.execute('SELECT ended_at, outcome FROM task_runs WHERE id=?', (context['run_id'],)).fetchone()
+            if task is None or run is None or task.status in ('done', 'archived') or run['outcome'] in _HANDED_ON:
+                settled = True
+            elif run['ended_at'] is not None:
+                # A crash between this commit and the ledger's leaves the row pending: the id tells the comment is there.
+                if not any(evt['delegation_id'] in c.body for c in kb.list_comments(conn, task.id) if c.author == 'delegate_task'):
+                    kb.add_comment(conn, task.id, author='delegate_task',
+                                   body=f"Subagent result of attempt {context['run_id']}, which ended without handing the card on. "
+                                        f"Check it, do not redo it.\n\n{_format_gateway_process_notification(evt)}")
+                settled = True
+    finally:
+        (ledger.complete_completion_delivery if settled else ledger.defer_completion_delivery)(evt['delegation_id'], claim)
+    return settled
+
+
+async def hand_over_card_results(group):
+    """A Kanban attempt's subagent results: None when the group is no card's, False to offer it again later.
+    The group shares one parent session."""
+    parent = str(group[0].get('parent_session_id') or '')
+    context = await asyncio.to_thread(card_attempt, parent) if parent else None
+    if context is None:
+        return None
+    return all([await asyncio.to_thread(settle_subagent_result, context, evt) for evt in group])
+
+
+def settle_earlier_attempts(task_id):
+    """Before a card's next attempt reads the card: put what the subagents of its dead attempts reported on it,
+    so the attempt neither loses nor repeats that work. The orphan sweep would bring it a minute later."""
+    import time
+    from agent.completion_notices.awaiting import release, take_ready
+    from agent.subagents.background import sweep_orphaned_completions
+    from persistence.authority.coordination import DELEGATION_ORPHAN_STALE_SECONDS
+    from terminal_backends.process_registry import process_registry
+    queue, attempts = process_registry.completion_queue, {}
+
+    def of_card(events):
+        for evt in events:
+            if evt.get('type') == 'async_delegation' and evt.get('parent_session_id') not in attempts:
+                attempts[evt.get('parent_session_id')] = card_attempt(evt.get('parent_session_id'))
+        return [e for e in events if (attempts.get(e.get('parent_session_id')) or {}).get('task_id') == task_id]
+    sweep_orphaned_completions(queue, now=time.time() + DELEGATION_ORPHAN_STALE_SECONDS)
+    taken = take_ready(queue, 0, select=of_card)
+    try:
+        for evt in taken:
+            if not settle_subagent_result(attempts[evt['parent_session_id']], evt):
+                queue.put(evt)
+    finally:
+        release(taken)
 
 
 def worker_result(path, params):

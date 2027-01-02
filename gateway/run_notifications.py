@@ -1535,14 +1535,16 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
     async def _deliver_async_delegation_group_scoped(self, group: list[dict]) -> Optional[bool]:
         from gateway.run import _format_gateway_process_notification
         from terminal_backends.process_registry import process_registry as _pr
+        from gateway.session_kanban import hand_over_card_results
+        if (handed := await hand_over_card_results(group)) is not None:
+            return handed
         route = await batch_admission_route(self, group[0], len(group))
         # API delivery does not start a model turn, so there is nothing to coalesce.
         # Keep each unit's stable identity with its row across partial delivery/retry.
         if group and group[0].get("origin_session_id"):
             outcomes = []
             for evt in group:
-                text = _format_gateway_process_notification(evt)
-                if text:
+                if text := _format_gateway_process_notification(evt):
                     outcomes.append(await self._deliver_completion_notification(text, evt))
             return False if False in outcomes else True
         deliverable: list[tuple[dict, str]] = []

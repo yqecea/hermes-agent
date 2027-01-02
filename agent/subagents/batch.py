@@ -366,6 +366,9 @@ def _resolve_async_wake_sid(
     # wins over legacy standalone launch markers, without changing terminal delivery.
     from gateway.session_finite import finite_turn_required
     finite = finite_turn_required()
+    from agent.turn_finite_completions import card_takes_helper_results
+    if not oneshot_session and card_takes_helper_results():
+        return ""
     if oneshot_session or finite is True or (finite is None and get_session_env("HERMES_SINGLE_QUERY_SESSION") == "1"):
         return None
 
@@ -451,6 +454,10 @@ _BACKGROUND_NOTES = {
         "after you END YOUR TURN: do anything that does not depend on them, then stop with a one-line status. Do not "
         "poll transcripts or artifacts to wait for them."
     ),
+    "card": (
+        " This card stays yours while a subagent runs: a status line instead of a tool call waits for the NEXT result "
+        "and does not hand the card off. Closing the card stops the subagents still running."
+    ),
     "control_hint": (
         "While a child runs you can orchestrate it live with this same tool: delegate_task(action='list') to see live "
         "children, action='steer' with subagent_id + message to redirect one, action='stop' with subagent_id to end "
@@ -472,6 +479,9 @@ def _dispatched_payload(batch: _Batch, units: list[tuple[_Batch, str]]) -> dict:
         "delegation_id": batch.live_deleg_id or units[0][1], "goals": goals,
         "note": _BACKGROUND_NOTES["one"] if n == 1 else _BACKGROUND_NOTES["many"].format(n=n, k=len(units)),
     }
+    from agent.delegation_context import owned_kanban_task
+    if owned_kanban_task():
+        payload["note"] += _BACKGROUND_NOTES["card"]
     if len(units) > 1 or n < len(batch.children):
         payload["units"] = [
             {"delegation_id": uid, "group": unit.group, "task_indexes": [i for (i, _, _) in unit.children]}

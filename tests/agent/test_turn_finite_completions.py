@@ -152,3 +152,85 @@ def test_an_answer_on_the_last_model_call_leaves_the_completion_for_the_session(
     with finite_turn_scope(True):
         assert finite_completion_note(_agent(calls_made=2, max_iterations=2), "owner-last") is None
     assert _queued_for(session) and not pr.process_registry.is_completion_consumed(session.id)
+
+
+@pytest.fixture
+def card(home, monkeypatch):
+    """A Kanban card's running attempt with ``delegation.independent_completions`` on, and its subagents' records."""
+    from contextlib import closing
+
+    from agent.subagents import background
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+
+    (home.path / ".hermes" / "config.yaml").write_text("delegation:\n  independent_completions: true\n", encoding="utf-8")
+    for name in ("HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_HOME", "HERMES_DELEGATED_CHILD_CONTEXT"):
+        monkeypatch.delenv(name, raising=False)
+    with closing(connect()) as conn:
+        task_id = kb.create_task(conn, title="Card", assignee="default")
+        kb.recompute_ready(conn)
+        task = kb.claim_task(conn, task_id)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", task_id)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(task.current_run_id))
+    monkeypatch.setattr(background, "_records", {})
+    agent = _agent()
+    agent.session_id, agent._interrupt_requested, agent._pending_steer = "card-session", False, None
+    agent._touch_activity = lambda *a, **k: None
+
+    def helper(name, result=None):
+        record = background._records.setdefault(name, {"status": "running", "parent_session_id": "card-session", "goals": ["g"]})
+        if result:
+            pr.process_registry.completion_queue.put({
+                "type": "async_delegation", "delegation_id": name, "parent_session_id": "card-session", "session_key": "",
+                "goal": "g", "status": "completed", "summary": result, "dispatched_at": 1.0, "completed_at": 2.0})
+            record["status"] = "completed"
+
+    def hand_off():
+        with closing(connect()) as conn:
+            assert kb.complete_task(conn, task_id, summary="done", expected_run_id=task.current_run_id)
+    return SimpleNamespace(agent=agent, helper=helper, hand_off=hand_off, records=background._records)
+
+
+def test_a_card_gets_each_subagent_result_while_a_slow_one_still_runs(card):
+    import threading
+
+    card.helper("slow")
+    card.helper("fast")
+    threading.Timer(0.3, card.helper, ("fast", "FAST_RESULT")).start()
+    with finite_turn_scope(True):
+        note = finite_completion_note(card.agent, "card-session")
+        assert note and "FAST_RESULT" in note
+        assert card.records["slow"]["status"] == "running"
+        card.helper("slow", "SLOW_RESULT")
+        note = finite_completion_note(card.agent, "card-session")
+        assert "SLOW_RESULT" in note and "FAST_RESULT" not in note, "each result arrives once"
+        assert finite_completion_note(card.agent, "card-session") is None, "nothing owed: the turn may end"
+
+
+def test_a_note_for_the_worker_ends_the_wait(card):
+    card.helper("slow")
+    card.agent._pending_steer = "operator note"
+    card.agent._drain_pending_steer = lambda: "operator note"
+    with finite_turn_scope(True):
+        assert finite_completion_note(card.agent, "card-session") == "operator note"
+
+
+def test_a_handed_off_card_stops_its_subagents_instead_of_waiting(card):
+    stopped = []
+    card.helper("slow")
+    card.records["slow"]["interrupt_fn"] = lambda *a, **k: stopped.append(True)
+    card.hand_off()
+    with finite_turn_scope(True):
+        assert finite_completion_note(card.agent, "card-session") is None
+    assert stopped
+
+
+@pytest.mark.parametrize("independent", [True, False])
+def test_a_card_detaches_subagents_only_with_independent_completions(card, home, independent):
+    from agent.subagents.batch import _resolve_async_wake_sid
+
+    (home.path / ".hermes" / "config.yaml").write_text(
+        f"delegation:\n  independent_completions: {str(independent).lower()}\n", encoding="utf-8")
+    with finite_turn_scope(True):
+        assert _resolve_async_wake_sid("") == ("" if independent else None)
+        assert _resolve_async_wake_sid("", oneshot_session=True) is None, "a one-shot's pinned schema still joins"
